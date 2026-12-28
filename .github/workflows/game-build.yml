@@ -1,0 +1,330 @@
+name: GenMC oyun derlemesi
+# Oyunun kendisini (horizon-official) Linux ve Windows için derler ve GENMC-RELEASE.md'deki adlarla paketler.
+# Horizon'un nightly hattının (upstream game-build.yml) yalnız bu iki platformudur: aynı profil, aynı
+# denetimler, aynı `xtask package`.
+#
+# Derlenen şey depo değil, yayımlanan horizon-source.tar.gz arşividir (LGPL: ikili dosyanın kaynağı odur).
+# Launcher ve web istemcisi arşive girmez. Bu dosya kaynağı içermeyen herkese açık bir depoda da çalışır:
+# orada `source_release` içindeki horizon-source.tar.gz derlenir (herkese açık depoda runner ücretsiz ve
+# 4 çekirdek / 16 GB; gizli depoda 2 çekirdek / 8 GB ve aylık dakika kotası).
+on:
+  push:
+    tags: ['game-*']
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Derlemenin tarihi (2026-12-28). Boşsa bugün (UTC)."
+        default: ''
+      lto:
+        description: "Son bağlamanın eniyilemesi. thin belleğe sığmazsa off (oyun biraz yavaşlar)."
+        type: choice
+        options: [thin, 'off']
+        default: thin
+      source_release:
+        description: "Kaynağı bu depoda olmayan derleme: horizon-source.tar.gz'yi taşıyan sürümün etiketi."
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: genmc-game-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Orijinal exporter sınıfları (Mojang'ın sunucu/istemci dosyalarına karşı derlenir) ve wasm standart
+  # kitaplığı upstream 0ee5716 derlemesinden alınır; mods/ ve tools/ci/rust-version onunla aynıdır.
+  # Upstream güncellenince bu üç satır da güncellenir.
+  UPSTREAM: 0ee5716f88bfaa425dfff7755b64244b5e99f17d
+  PARTS_URL: https://github.com/GenMC-tr/genmc-game-builds/releases/download/26.4.1/horizon-linux-x86_64.tar.gz
+  PARTS_SHA256: 030d8d7fcfc66cae1b9e7920a5e7e9adbff01fd936da39dc92817ee35742779a
+
+jobs:
+  source:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      date: ${{ steps.name.outputs.date }}
+      short: ${{ steps.name.outputs.short }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Kaynak arşivi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RELEASE: ${{ inputs.source_release }}
+        run: |
+          set -euo pipefail
+          mkdir out
+          if [ -n "$SOURCE_RELEASE" ]; then
+            gh release download "$SOURCE_RELEASE" -R "$GITHUB_REPOSITORY" -p horizon-source.tar.gz -D out
+          else
+            git archive --format=tar.gz --prefix="genmc-${GITHUB_SHA:0:7}/" -o out/horizon-source.tar.gz HEAD -- . \
+              ':(exclude)launcher' ':(exclude)web' ':(exclude).github' ':(exclude)GENMC-RELEASE.md'
+          fi
+          ls -l out
+      - name: Derlemenin adı
+        id: name
+        env:
+          DATE: ${{ inputs.date }}
+        run: |
+          set -euo pipefail
+          date=${DATE:-$(date -u +%F)}
+          [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::tarih değil: $date"; exit 1; }
+          # Arşivin tek üst klasörü (genmc-<commit>) hangi commit olduğunu söyler.
+          tar tzf out/horizon-source.tar.gz > names.txt
+          top=$(cut -d/ -f1 names.txt | sort -u)
+          [[ "$top" =~ ^genmc-([0-9a-f]{7})$ ]] || { echo "::error::beklenmeyen üst klasör: $top"; exit 1; }
+          short=${BASH_REMATCH[1]}
+          { echo "date=$date"; echo "short=$short"; } | tee -a "$GITHUB_OUTPUT"
+          echo "nightly-$date-$short" >> "$GITHUB_STEP_SUMMARY"
+      - name: Exporter sınıfları ve wasm std
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o parts.tar.gz "$PARTS_URL"
+          echo "$PARTS_SHA256  parts.tar.gz" | sha256sum -c -
+          mkdir parts
+          tar xzf parts.tar.gz -C parts --strip-components=1 \
+            horizon-linux-x86_64/exporters horizon-linux-x86_64/horizon-wasm-std.wasm
+          ls parts parts/exporters
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-source.tar.gz
+          path: out/horizon-source.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: game-parts
+          path: parts/
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            # glibc 2.35, upstream'inki gibi.
+            os: ubuntu-22.04
+            dir: horizon-linux-x86_64
+            asset: horizon-linux-x86_64.tar.gz
+          - name: windows
+            os: windows-2025
+            dir: horizon-windows-x64
+            asset: horizon-windows-x64.zip
+            exe: .exe
+            # C çalışma zamanı içinde: Visual C++ paketi kurulu olmayan bilgisayarda da açılır.
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    # Horizon'un 4 çekirdekli hosted runner'larında 35-77 dakika sürüyordu; 2 çekirdekte katı.
+    timeout-minutes: 350
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.lto || 'thin' }}
+      HORIZON_VERSION: nightly-${{ needs.source.outputs.date }}
+      HORIZON_NIGHTLY: ${{ needs.source.outputs.date }} ${{ needs.source.outputs.short }}
+      BIN: target/release
+      EXE: ${{ matrix.exe }}
+      PYTHON: ${{ matrix.exe && 'python' || 'python3' }}
+      # Windows'un konsol kodlaması Türkçe/Unicode çıktıda betikleri düşürmesin.
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: horizon-source.tar.gz
+          path: in
+      - uses: actions/download-artifact@v4
+        with:
+          name: game-parts
+          path: parts
+      - name: Kaynağı aç
+        # `xtask package` sürüm klasörünün kaynaklarını `git archive HEAD` ile alır: arşiv tek commit'lik depo olur.
+        run: |
+          set -euo pipefail
+          tar xzf in/horizon-source.tar.gz --strip-components=1
+          rm -rf in
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git init -q .
+          git add -A -f -- . ':(exclude)parts'
+          git -c user.name=GenMC -c user.email=genmc@users.noreply.github.com commit -q -m "genmc ${{ needs.source.outputs.short }}"
+          mv parts/exporters exporters
+          echo "rust=$(cat tools/ci/rust-version)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.rust }}
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: game-${{ matrix.name }}
+          cache-on-failure: true
+      - name: Linux kitaplıkları
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev cmake \
+            libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev
+      - name: Disk ve takas alanı
+        # 8 GB'lık runner'da son bağlama (thin LTO) takas ister, ama diski dolduran bir takas dosyası
+        # runner'ı düşürür: önce hazır gelen, burada kullanılmayan araçlar silinir, derlemeye 20 GB
+        # ayrılır, takas kalanından en çok 8 GB alır. Olmazsa uyarır, derleme takassız sürer.
+        if: runner.os == 'Linux'
+        run: |
+          set +e
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /usr/share/swift /opt/hostedtoolcache/CodeQL
+          ram=$(awk '/^MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
+          swap=$(awk '/^SwapTotal/ {print int($2 / 1048576)}' /proc/meminfo)
+          free_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)
+          size=$(( free_gb - 20 ))
+          if [ "$size" -gt 8 ]; then size=8; fi
+          if [ "$ram" -ge 14 ] || [ "$swap" -ge 8 ]; then
+            echo "Takas gerekmiyor: ${ram} GB RAM, ${swap} GB takas"
+          elif [ "$size" -lt 2 ]; then
+            echo "::warning::Takas açılmadı: diskte ${free_gb} GB boş"
+          elif ! { sudo fallocate -l "${size}G" /genmc-swap && sudo chmod 600 /genmc-swap \
+              && sudo mkswap /genmc-swap && sudo swapon /genmc-swap; }; then
+            sudo rm -f /genmc-swap
+            echo "::warning::Takas açılamadı, derleme takassız sürüyor"
+          fi
+          free -m; df -h /; nproc
+          exit 0
+      - name: Oyun, horizon-ctl, horizon-prepare ve horizon-server
+        run: |
+          set -euo pipefail
+          # Programlar sırayla: ikisinin LTO'su aynı anda belleğe sığmayabilir. Paket listesi hep aynı kalır
+          # ki özellikler değişip ortak crate'ler yeniden derlenmesin.
+          for bin in horizon-official horizon-server horizon-prepare horizon-ctl; do
+            cargo build --release --locked -p horizon-official -p horizon-ctl -p horizon-prepare -p horizon-server \
+              --bin "$bin"
+          done
+          # Launcher ve oyuncular resmî oyunu horizon-client adıyla bilir.
+          cp -f "$BIN/horizon-official$EXE" "$BIN/horizon-client$EXE"
+          cp parts/horizon-wasm-std.wasm "$BIN/horizon-wasm-std.wasm"
+      - name: Yalnız sistem kitaplıkları, x64, temel işlemci
+        run: |
+          set -euo pipefail
+          programs=()
+          for name in horizon-client horizon-ctl horizon-prepare horizon-server; do
+            programs+=("$BIN/$name$EXE")
+            "$PYTHON" tools/check_imports.py "$BIN/$name$EXE"
+          done
+          if [ -n "$EXE" ]; then "$PYTHON" tools/check_pe_arch.py x64 "${programs[@]}"; fi
+          "$PYTHON" tools/check_cpu_baseline.py "${programs[@]}"
+      - name: Her program açılıyor
+        run: |
+          set -euo pipefail
+          "$BIN/horizon-client$EXE" --help > help.txt
+          grep -q -- '--resources' help.txt
+          "$BIN/horizon-ctl$EXE" --help > /dev/null
+          "$BIN/horizon-prepare$EXE" --help > help.txt
+          grep -q -- '--minecraft-dir' help.txt
+          rm help.txt
+          for name in horizon-prepare horizon-server; do
+            out=$("$BIN/$name$EXE" --version | tr -d '\r')
+            [ "$out" = "$name $HORIZON_VERSION" ] || { echo "::error::$out"; exit 1; }
+          done
+      - name: Paket
+        run: |
+          set -euo pipefail
+          cargo run --locked -p xtask -- package "$BIN/horizon-client$EXE" "dist/${{ matrix.dir }}"
+          if [ -n "$EXE" ]; then
+            "$PYTHON" tools/ci/fetch_dxc.py "dist/${{ matrix.dir }}"
+            cd dist && 7z a -tzip "${{ matrix.asset }}" "${{ matrix.dir }}" > /dev/null
+          else
+            cd dist && tar czf "${{ matrix.asset }}" "${{ matrix.dir }}"
+          fi
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  # Yayımlanacak dosyaların tamamı, GENMC-RELEASE.md'deki adlarla.
+  release-files:
+    needs: [source, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: horizon-*
+          path: release
+          merge-multiple: true
+      - name: Özetler, BUILD.json ve pinned_game.rs satırı
+        env:
+          DATE: ${{ needs.source.outputs.date }}
+          SHORT: ${{ needs.source.outputs.short }}
+        run: |
+          set -euo pipefail
+          cd release
+          tar xzOf horizon-source.tar.gz "genmc-$SHORT/LICENSE" > LICENSE.txt
+          sha256sum horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-source.tar.gz > SHA256SUMS
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          date, short = os.environ['DATE'], os.environ['SHORT']
+          digest = lambda n: hashlib.sha256(Path(n).read_bytes()).hexdigest()
+          size = lambda n: Path(n).stat().st_size
+          names = ['horizon-windows-x64.zip', 'horizon-linux-x86_64.tar.gz', 'horizon-source.tar.gz']
+          Path('BUILD.json').write_text(json.dumps({
+              'minecraft': '26.4.1', 'build': f'nightly-{date}-{short}',
+              'upstream': {'repository': 'https://github.com/horizon-rust/horizon', 'commit': os.environ['UPSTREAM']},
+              'run': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              'files': {n: {'sha256': digest(n), 'size': size(n)} for n in names},
+              'note': 'GenMC derlemesi: Horizon kaynağı üzerinde GenMC değişiklikleri; kaynak horizon-source.tar.gz.',
+          }, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+          rows = ''.join(f'            (\n                "{n}",\n                "{digest(n)}",\n                {size(n):_},\n            ),\n' for n in names[:2])
+          row = (f'    Build {{\n        tag: "nightly-{date}-{short}",\n        title: "Nightly {date} · {short}",\n'
+                 f'        minecraft: "26.4.1",\n        release: "26.4.1-3",\n        sums: "{digest("SHA256SUMS")}",\n'
+                 f'        files: &[\n{rows}        ],\n    }},\n')
+          print(row)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              out.write(f'launcher/src/pinned_game.rs:\n```rust\n{row}```\n')
+          PY
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genmc-game-release
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  # Arşivleri bekletmez: GenMC'nin oyuna eklediklerinin testleri.
+  test:
+    needs: source
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: horizon-source.tar.gz
+          path: in
+      - run: tar xzf in/horizon-source.tar.gz --strip-components=1 && echo "rust=$(cat tools/ci/rust-version)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.rust }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: game-test
+          cache-on-failure: true
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev cmake \
+            libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev
+      - run: cargo test --locked -p horizon-hooks -p horizon-official-servers
+      # Sesli sohbet: birim testleri, sonra testin içindeki sahte ses sunucusuna karşı tüm istemci
+      # (aygıtsız: mikrofon ve hoparlörün yerini test alır).
+      - run: cargo test --locked -p horizon-voice -p horizon-voicechat
+      - run: cargo test --locked -p horizon-voice --no-default-features
+      - run: cargo test --locked -p horizon-client --lib multiplayer::tests -- --include-ignored

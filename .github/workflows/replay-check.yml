@@ -1,0 +1,42 @@
+name: Tekrar denetimi
+# Kayıt silme, yeniden adlandırma ve kesmenin testleri. game-build.yml gibi, kaynağı içermeyen herkese açık
+# depoda `source_release` içindeki horizon-source.tar.gz ile koşar.
+on:
+  workflow_dispatch:
+    inputs:
+      source_release:
+        description: "horizon-source.tar.gz'yi taşıyan sürümün etiketi."
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - name: Kaynağı aç
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RELEASE: ${{ inputs.source_release }}
+        run: |
+          set -euo pipefail
+          gh release download "$SOURCE_RELEASE" -R "$GITHUB_REPOSITORY" -p horizon-source.tar.gz -D in
+          tar xzf in/horizon-source.tar.gz --strip-components=1
+          rm -rf in
+          echo "rust=$(cat tools/ci/rust-version)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.rust }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: replay-check
+          cache-on-failure: true
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev cmake \
+            libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev
+      - run: cargo test --locked -p horizon-client --lib -- native_recording studio:: native_config_files screen_open_tests
