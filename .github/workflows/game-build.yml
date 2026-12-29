@@ -304,7 +304,11 @@ jobs:
   test:
     needs: source
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -327,4 +331,5 @@ jobs:
       # (aygıtsız: mikrofon ve hoparlörün yerini test alır).
       - run: cargo test --locked -p horizon-voice -p horizon-voicechat
       - run: cargo test --locked -p horizon-voice --no-default-features
-      - run: cargo test --locked -p horizon-client --lib multiplayer::tests -- --include-ignored
+      # horizon-client'ın kendi testleri burada değil: test ikilisi 16 GB'lık runner'ı düşürüyor
+      # (client-tests.yml, replay-check.yml).
